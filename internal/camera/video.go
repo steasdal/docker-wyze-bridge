@@ -63,6 +63,7 @@ func (c *Camera) observeFlow(connected bool, consumers int, bytes int, now time.
 		c.dialFailures = 0
 		c.stuckPolls = 0
 		c.videoFailStreak = 0
+		c.tutkFailStreak = 0
 	case !connected && consumers == 0:
 		c.video = VideoIdle
 		c.stalledPolls = 0
@@ -325,22 +326,36 @@ func (m *Manager) retryIfStalled(cam *Camera, hasVideo bool, consumers int, now 
 	if !unhealed {
 		reason = "consumers attached but no video arriving"
 	}
-	if !m.restartStream(cam, reason, now, gap) {
+	go2rtc := m.claimRestart(cam, now, gap)
+	if go2rtc == nil {
 		return
 	}
+	// A TUTK camera that keeps failing real dials (or sits with
+	// consumers and no video track) across restarts counts toward
+	// TUTK_FALLBACK_THRESHOLD. Checking before launchRestart ensures
+	// the promoting PUT immediately registers the WebRTC source URL.
+	_, protocol := m.streamSourceFor(cam)
+	promoted := m.recordTUTKFailure(cam, protocol)
+	if promoted {
+		reason = "promoted to WebRTC after repeated TUTK failures"
+	}
 	cam.mu.Lock()
-	cam.videoFailStreak++
+	if promoted {
+		cam.videoFailStreak = 0
+	} else {
+		cam.videoFailStreak++
+	}
 	cam.stuckPolls = 0
 	cam.mu.Unlock()
+	m.launchRestart(go2rtc, cam, reason, gap)
 }
 
-// restartStream puts a camera's go2rtc stream back (a PUT, which
-// gives the name a fresh stream), at most once per gap, and tells the
-// players to reconnect. Reports whether it started one.
-func (m *Manager) restartStream(cam *Camera, reason string, now time.Time, gap time.Duration) bool {
+// claimRestart returns the go2rtc client and stamps cam.lastRestart if
+// at least gap has elapsed since the previous restart; otherwise nil.
+func (m *Manager) claimRestart(cam *Camera, now time.Time, gap time.Duration) *go2rtcmgr.APIClient {
 	go2rtc := m.go2rtcClient()
 	if go2rtc == nil {
-		return false
+		return nil
 	}
 	cam.mu.Lock()
 	due := cam.lastRestart.IsZero() || now.Sub(cam.lastRestart) >= gap
@@ -349,8 +364,14 @@ func (m *Manager) restartStream(cam *Camera, reason string, now time.Time, gap t
 	}
 	cam.mu.Unlock()
 	if !due {
-		return false
+		return nil
 	}
+	return go2rtc
+}
+
+// launchRestart puts a camera's go2rtc stream back (a PUT, which gives
+// the name a fresh stream) and tells players to reconnect.
+func (m *Manager) launchRestart(go2rtc *go2rtcmgr.APIClient, cam *Camera, reason string, gap time.Duration) {
 	m.log.Warn().Str("cam", cam.Name()).Str("reason", reason).Dur("next_in", gap).
 		Msg("restarting a stream with no video")
 	go func() {
@@ -359,6 +380,17 @@ func (m *Manager) restartStream(cam *Camera, reason string, now time.Time, gap t
 			m.onStreamRestart(cam, reason)
 		}
 	}()
+}
+
+// restartStream puts a camera's go2rtc stream back (a PUT, which
+// gives the name a fresh stream), at most once per gap, and tells the
+// players to reconnect. Reports whether it started one.
+func (m *Manager) restartStream(cam *Camera, reason string, now time.Time, gap time.Duration) bool {
+	go2rtc := m.claimRestart(cam, now, gap)
+	if go2rtc == nil {
+		return false
+	}
+	m.launchRestart(go2rtc, cam, reason, gap)
 	return true
 }
 
