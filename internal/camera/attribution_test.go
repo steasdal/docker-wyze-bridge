@@ -70,7 +70,10 @@ func TestConnectError(t *testing.T) {
 		"read udp 192.168.2.110:32761: i/o timeout",
 		"websocket: bad handshake",
 		"http: 502 Bad Gateway",
+		"http: 502 bad gateway",
 		"http: 503 Service Unavailable",
+		"503 service unavailable",
+		"WYZE: K10001 FAILED: TIMEOUT WAITING FOR RESPONSE",
 		"get_streams: Wyze cloud HTTP 500",
 	}
 	for _, msg := range dialErrors {

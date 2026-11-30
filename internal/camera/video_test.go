@@ -498,6 +498,85 @@ func TestRestartIfFrozen_ReplacesSilentConnectedWebRTCStream(t *testing.T) {
 	}
 }
 
+func TestRestartIfFrozen_WebRTCMidStreamFreezeWhileAudioContinues(t *testing.T) {
+	// A WebRTC camera that was live and then stops delivering video
+	// frames while audio packets keep flowing must still transition to
+	// no_video and trigger a single PUT restart; an idle WebRTC camera
+	// with no consumers must be left alone.
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method)
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	mgr, _ := newLanIPTestManager(t, nil)
+	mgr.SetGo2RTCAPI(go2rtcmgr.NewAPIClient(srv.URL, zerolog.Nop()))
+
+	cam := NewCamera(wyzeapi.CameraInfo{Name: "front_bell", Model: "GW_DBD", MAC: "GW_DBD_80482C0D6B01"}, "hd", true, false)
+	cam.SetState(StateStreaming)
+	mgr.cameras[cam.Name()] = cam
+
+	restarted := make(chan string, 4)
+	mgr.OnStreamRestart(func(c *Camera, reason string) { restarted <- c.Name() + ":" + reason })
+
+	makeInfo := func(video, audio, consumers int) *go2rtcmgr.StreamInfo {
+		var cons []go2rtcmgr.ConsumerInfo
+		for range consumers {
+			cons = append(cons, go2rtcmgr.ConsumerInfo{})
+		}
+		return &go2rtcmgr.StreamInfo{
+			Producers: []go2rtcmgr.ProducerInfo{{
+				URL:        "webrtc:http://127.0.0.1:5080/internal/wyze/webrtc/front_bell#format=wyze",
+				RemoteAddr: "52.10.20.30:443",
+				Receivers: []go2rtcmgr.ReceiverInfo{
+					{Bytes: video, Codec: go2rtcmgr.CodecInfo{Name: "H264", Type: "video"}},
+					{Bytes: audio, Codec: go2rtcmgr.CodecInfo{Name: "OPUS", Type: "audio"}},
+				},
+			}},
+			Consumers: cons,
+		}
+	}
+
+	now := time.Now()
+	// Live video + audio.
+	mgr.observeVideo(cam, makeInfo(10000, 1000, 1), now)
+	mgr.observeVideo(cam, makeInfo(20000, 2000, 1), now.Add(30*time.Second))
+	if cam.Video() != VideoLive {
+		t.Fatalf("expected VideoLive while bytes advance, got %v", cam.Video())
+	}
+
+	// Video freezes at 20000 while audio keeps growing, but 0 consumers:
+	// must NOT restart while nobody is watching.
+	mgr.observeVideo(cam, makeInfo(20000, 3000, 0), now.Add(60*time.Second))
+	mgr.observeVideo(cam, makeInfo(20000, 4000, 0), now.Add(90*time.Second))
+	select {
+	case got := <-restarted:
+		t.Fatalf("restarted idle WebRTC camera with 0 consumers: %q", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Now a viewer is attached while video remains frozen at 20000:
+	// triggers a single PUT restart.
+	mgr.observeVideo(cam, makeInfo(20000, 5000, 1), now.Add(120*time.Second))
+	select {
+	case got := <-restarted:
+		if got != "front_bell:connected but silent" {
+			t.Errorf("OnStreamRestart = %q, want front_bell:connected but silent", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("frozen WebRTC stream with viewer attached was not restarted")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls[0] != "PUT" {
+		t.Errorf("go2rtc calls = %v, want [PUT]", calls)
+	}
+}
+
 func TestObserveVideo_AudioAloneIsNotVideo(t *testing.T) {
 	// go2rtc tags each receiver with what it carries. A camera whose
 	// video stopped while audio keeps coming has moving byte totals
