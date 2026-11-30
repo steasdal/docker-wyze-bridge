@@ -421,6 +421,83 @@ func TestRestartIfFrozen_ReplacesSilentConnectedStream(t *testing.T) {
 	}
 }
 
+func TestRestartIfFrozen_ReplacesSilentConnectedWebRTCStream(t *testing.T) {
+	// A WebRTC/KVS camera (e.g. HL_CAM4 or GW_DBD) can negotiate SDP —
+	// giving go2rtc a connected producer with a video receiver — yet
+	// deliver 0 bytes or stall mid-stream. Two quiet polls with viewers
+	// attached must replace the stream via PUT (never DELETE) and fire
+	// OnStreamRestart, while publish-only Gwell P2P slots remain skipped.
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method)
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	mgr, _ := newLanIPTestManager(t, nil)
+	mgr.SetGo2RTCAPI(go2rtcmgr.NewAPIClient(srv.URL, zerolog.Nop()))
+
+	cam := NewCamera(wyzeapi.CameraInfo{Name: "garage_v4", Model: "HL_CAM4", MAC: "AABBCCDDEE04"}, "hd", true, false)
+	cam.SetForceWebRTC(true)
+	cam.SetState(StateStreaming)
+	mgr.cameras[cam.Name()] = cam
+
+	gwellCam := NewCamera(wyzeapi.CameraInfo{Name: "window_og", Model: "GW_WC", MAC: "GW_WC_000000000001", LanIP: "192.168.4.50"}, "hd", true, false)
+	gwellCam.SetState(StateStreaming)
+	mgr.cameras[gwellCam.Name()] = gwellCam
+
+	restarted := make(chan string, 4)
+	mgr.OnStreamRestart(func(c *Camera, _ string) { restarted <- c.Name() })
+
+	// SDP negotiated a video receiver, remote_addr is present, 0 bytes arriving.
+	silentWebRTC := &go2rtcmgr.StreamInfo{
+		Producers: []go2rtcmgr.ProducerInfo{{
+			URL:        "webrtc:http://127.0.0.1:5080/internal/wyze/webrtc/garage_v4#format=wyze",
+			RemoteAddr: "52.10.20.30:443",
+			Receivers: []go2rtcmgr.ReceiverInfo{
+				{Bytes: 0, Codec: go2rtcmgr.CodecInfo{Name: "H264", Type: "video"}},
+			},
+		}},
+		Consumers: []go2rtcmgr.ConsumerInfo{{}},
+	}
+	now := time.Now()
+	mgr.observeVideo(cam, silentWebRTC, now)
+	mgr.observeVideo(cam, silentWebRTC, now.Add(30*time.Second))
+
+	select {
+	case name := <-restarted:
+		if name != "garage_v4" {
+			t.Errorf("restarted %q, want garage_v4", name)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("silent connected WebRTC stream was not restarted")
+	}
+
+	// Inside frozenRestartGap: must not restart again.
+	mgr.observeVideo(cam, silentWebRTC, now.Add(60*time.Second))
+	select {
+	case <-restarted:
+		t.Error("restarted WebRTC stream twice inside frozenRestartGap")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Publish-only Gwell P2P slot must still be skipped by restartIfFrozen.
+	mgr.restartIfFrozen(gwellCam, VideoNoVideo, true, 1, now)
+	select {
+	case name := <-restarted:
+		t.Errorf("gwell publish-only stream %q should not be restarted by restartIfFrozen", name)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls[0] != "PUT" {
+		t.Errorf("go2rtc calls = %v, want one PUT", calls)
+	}
+}
+
 func TestObserveVideo_AudioAloneIsNotVideo(t *testing.T) {
 	// go2rtc tags each receiver with what it carries. A camera whose
 	// video stopped while audio keeps coming has moving byte totals
