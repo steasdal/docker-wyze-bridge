@@ -751,26 +751,26 @@ func (m *Manager) maybeReportChronic(camName string, errorCount int) {
 
 // recordTUTKFailure bumps the camera's TUTK-fail streak and, if the
 // configured threshold is met, flips the camera to the WebRTC path
-// for the rest of the process lifetime. Only counts when we're
-// currently attempting the TUTK protocol — WebRTC / Gwell paths and
-// already-promoted cameras are skipped. Wyze's 2025-02 firmware
-// disabled TUTK on newer HL_CAM4 units without disabling the mars-
-// webcsrv KVS path, so promotion recovers those cameras without
-// operator intervention. See DOCS/TUTK_WEBRTC_FALLBACK_DESIGN.md.
-func (m *Manager) recordTUTKFailure(cam *Camera, protocol string) {
+// for the rest of the process lifetime. Returns true if this call
+// promoted the camera. Only counts when we're currently attempting the
+// TUTK protocol — WebRTC / Gwell paths and already-promoted cameras are
+// skipped. Wyze's 2025-02 firmware disabled TUTK on newer HL_CAM4 units
+// without disabling the mars-webcsrv KVS path, so promotion recovers
+// those cameras without operator intervention.
+func (m *Manager) recordTUTKFailure(cam *Camera, protocol string) bool {
 	if protocol != "tutk" {
-		return
+		return false
 	}
 	threshold := m.cfg.TUTKFallbackThreshold
 	if threshold <= 0 {
-		return // operator disabled auto-fallback
+		return false // operator disabled auto-fallback
 	}
 	if cam.ForceWebRTC() {
-		return // already promoted
+		return false // already promoted
 	}
 	streak := cam.IncrementTUTKFail()
 	if streak < threshold {
-		return
+		return false
 	}
 	// Cross-check: only promote if the model can plausibly stream
 	// via WebRTC. The shim will call /v4/camera/get_streams which
@@ -781,7 +781,7 @@ func (m *Manager) recordTUTKFailure(cam *Camera, protocol string) {
 	// Model on — the shim's error response is the operator-visible
 	// signal if the coin flip lands wrong.
 	if !cam.SetForceWebRTC(true) {
-		return
+		return false
 	}
 	cam.ResetTUTKFail()
 	m.log.Warn().
@@ -792,6 +792,7 @@ func (m *Manager) recordTUTKFailure(cam *Camera, protocol string) {
 	if m.onProtocolFallback != nil {
 		m.onProtocolFallback(cam.Name(), "tutk", "webrtc", streak)
 	}
+	return true
 }
 
 // clearChronic fires onChronicRecover if the camera was previously
