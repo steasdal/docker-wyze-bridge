@@ -105,8 +105,10 @@ type Client struct {
 // SetAuthObserver attaches callbacks for auth lifecycle events.
 // Either may be nil.
 func (c *Client) SetAuthObserver(onFailure func(error), onRecover func()) {
+	c.authMu.Lock()
 	c.onAuthFailure = onFailure
 	c.onAuthRecover = onRecover
+	c.authMu.Unlock()
 }
 
 // NewClient creates a new Wyze API client.
@@ -262,11 +264,14 @@ func (c *Client) RefreshToken() (*AuthState, error) {
 		return nil, fmt.Errorf("refresh_token: %w", err)
 	}
 
-	updated := cloneAuth(cur)
-	if at, ok := resp["access_token"].(string); ok {
-		updated.AccessToken = at
+	at, _ := resp["access_token"].(string)
+	if at == "" {
+		return nil, fmt.Errorf("refresh_token: response missing access_token")
 	}
-	if rt, ok := resp["refresh_token"].(string); ok {
+
+	updated := cloneAuth(cur)
+	updated.AccessToken = at
+	if rt, ok := resp["refresh_token"].(string); ok && rt != "" {
 		updated.RefreshToken = rt
 	}
 	updated.ExpiresAt = time.Now().Add(23 * time.Hour)
@@ -385,14 +390,20 @@ func (c *Client) doAuthenticated(fn func(auth *AuthState) (map[string]interface{
 }
 
 func (c *Client) notifyAuthFailure(err error) {
-	if c.onAuthFailure != nil {
-		c.onAuthFailure(err)
+	c.authMu.RLock()
+	fn := c.onAuthFailure
+	c.authMu.RUnlock()
+	if fn != nil {
+		fn(err)
 	}
 }
 
 func (c *Client) notifyAuthRecover() {
-	if c.onAuthRecover != nil {
-		c.onAuthRecover()
+	c.authMu.RLock()
+	fn := c.onAuthRecover
+	c.authMu.RUnlock()
+	if fn != nil {
+		fn()
 	}
 }
 
