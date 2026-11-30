@@ -14,6 +14,37 @@
  * - Customized built-in elements (extends HTMLVideoElement) because Safari
  * - Autoplay for WebRTC in Safari
  */
+/**
+ * Rewrite go2rtc's relative HLS media-playlist path ("hls/playlist.m3u8?id=...")
+ * to an absolute URL derived from wsURL. Direct go2rtc endpoints end in /api/ws
+ * and serve playlists under /api/hls/; wyze-bridge's reverse proxy exposes /ws
+ * and forwards /hls/<path> to /api/<path>, so playlists live under /hls/hls/.
+ * @param {string} wsURL
+ * @param {string} playlist
+ * @returns {string}
+ */
+export function rewriteHlsPlaylist(wsURL, playlist) {
+    const wsIdx = wsURL.indexOf('/ws');
+    if (wsIdx < 0) return playlist;
+    const base = 'http' + wsURL.substring(2, wsIdx);
+    const prefix = base.endsWith('/api') ? base + '/hls/' : base + '/hls/hls/';
+    return playlist.replace(/(^|\n)hls\//g, '$1' + prefix);
+}
+
+/**
+ * Remove MSE from a comma-separated mode list after MEDIA_ERR_DECODE, falling
+ * back to webrtc,hls,mjpeg when MSE was the only configured mode.
+ * @param {string} mode
+ * @returns {string}
+ */
+export function fallbackModeOnDecodeError(mode) {
+    const remaining = (mode || '')
+        .split(',')
+        .map(m => m.trim())
+        .filter(m => m && m !== 'mse');
+    return remaining.length ? remaining.join(',') : 'webrtc,hls,mjpeg';
+}
+
 export class VideoRTC extends HTMLElement {
     constructor() {
         super();
@@ -250,6 +281,7 @@ export class VideoRTC extends HTMLElement {
 
         this.video.addEventListener('error', ev => {
             const err = this.video.error;
+            if (!err && !this.video.getAttribute('src') && !this.video.srcObject) return;
             // https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code
             const MEDIA_ERRORS = {
                 1: 'MEDIA_ERR_ABORTED',
@@ -265,6 +297,12 @@ export class VideoRTC extends HTMLElement {
                 networkState: this.video.networkState,
                 currentTime: this.video.currentTime
             });
+            // Safari/WebKit rejects some Wyze H.264/AAC fMP4 streams in MSE
+            // with MEDIA_ERR_DECODE (code 3). Drop MSE so the reconnect falls
+            // back to WebRTC/HLS instead of looping forever.
+            if (err && err.code === 3 && this.mseCodecs) {
+                this.mode = fallbackModeOnDecodeError(this.mode);
+            }
             if (this.ws) this.ws.close(); // run reconnect for broken MSE stream
         });
 
@@ -338,8 +376,13 @@ export class VideoRTC extends HTMLElement {
             this.pc = null;
         }
 
-        this.video.src = '';
-        this.video.srcObject = null;
+        if (this.video) {
+            // Avoid `video.src = ''`, which makes Safari/WebKit resolve ""
+            // to the document URL and asynchronously emit MEDIA_ERR_SRC_NOT_SUPPORTED.
+            this.video.removeAttribute('src');
+            this.video.srcObject = null;
+            this.video.load();
+        }
     }
 
     /**
@@ -448,6 +491,7 @@ export class VideoRTC extends HTMLElement {
 
         this.onmessage['mse'] = msg => {
             if (msg.type !== 'mse') return;
+            if (ms.readyState !== 'open') return;
 
             this.mseCodecs = msg.value;
 
@@ -481,14 +525,27 @@ export class VideoRTC extends HTMLElement {
                 }
             });
 
-            const buf = new Uint8Array(2 * 1024 * 1024);
+            let buf = new Uint8Array(2 * 1024 * 1024);
+            const bufMax = 8 * 1024 * 1024;
             let bufLen = 0;
 
             this.ondata = data => {
                 if (sb.updating || bufLen > 0) {
                     const b = new Uint8Array(data);
+                    const need = bufLen + b.byteLength;
+                    if (need > buf.byteLength) {
+                        if (need > bufMax) {
+                            // Decoder fell too far behind; reset cleanly instead of throwing RangeError.
+                            bufLen = 0;
+                            if (this.ws) this.ws.close();
+                            return;
+                        }
+                        const next = new Uint8Array(Math.min(bufMax, Math.max(need, buf.byteLength * 2)));
+                        next.set(buf.subarray(0, bufLen));
+                        buf = next;
+                    }
                     buf.set(b, bufLen);
-                    bufLen += b.byteLength;
+                    bufLen = need;
                     // console.debug('VideoRTC.buffer', b.byteLength, bufLen);
                 } else {
                     try {
@@ -642,8 +699,7 @@ export class VideoRTC extends HTMLElement {
         this.onmessage['hls'] = msg => {
             if (msg.type !== 'hls') return;
 
-            const url = 'http' + this.wsURL.substring(2, this.wsURL.indexOf('/ws')) + '/hls/';
-            const playlist = msg.value.replace('hls/', url);
+            const playlist = rewriteHlsPlaylist(this.wsURL, msg.value);
             this.video.src = 'data:application/vnd.apple.mpegurl;base64,' + btoa(playlist);
             this.play();
         };
