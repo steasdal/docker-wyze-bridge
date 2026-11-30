@@ -6,11 +6,13 @@ import (
 	cryptoRand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -87,6 +89,8 @@ type Client struct {
 	log           zerolog.Logger
 	httpClient    *http.Client
 	creds         Credentials
+	authMu        sync.RWMutex // guards auth pointer; never held across HTTP calls
+	refreshMu     sync.Mutex   // serializes EnsureAuth / 2001 reauth so callers coalesce
 	auth          *AuthState
 	bridgeVer     string
 	metrics       *apiMetrics
@@ -120,14 +124,26 @@ func NewClient(creds Credentials, bridgeVersion string, log zerolog.Logger) *Cli
 	}
 }
 
-// Auth returns the current auth state (may be nil).
+func cloneAuth(a *AuthState) *AuthState {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+// Auth returns a snapshot copy of the current auth state (may be nil).
 func (c *Client) Auth() *AuthState {
-	return c.auth
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
+	return cloneAuth(c.auth)
 }
 
 // SetAuth sets the auth state (e.g., restored from state file).
 func (c *Client) SetAuth(auth *AuthState) {
-	c.auth = auth
+	c.authMu.Lock()
+	c.auth = cloneAuth(auth)
+	c.authMu.Unlock()
 }
 
 // Login authenticates with the Wyze API.
@@ -174,9 +190,9 @@ func (c *Client) Login() (*AuthState, error) {
 	// Token usually valid for ~24h; we'll refresh at ExpiresAt - 5min
 	auth.ExpiresAt = time.Now().Add(23 * time.Hour)
 
-	c.auth = auth
+	c.SetAuth(auth)
 	c.log.Info().Msg("login successful")
-	return auth, nil
+	return cloneAuth(auth), nil
 }
 
 // completeMFA completes MFA login using TOTP.
@@ -203,8 +219,8 @@ func (c *Client) completeMFA(auth *AuthState, mfaDetails map[string]interface{})
 	}
 
 	headers := map[string]string{
-		"X-API-Key": wyzeAppAPIKey,
-		"phone-id":  auth.PhoneID,
+		"X-API-Key":  wyzeAppAPIKey,
+		"phone-id":   auth.PhoneID,
 		"user-agent": "wyze_ios_" + appVersion,
 	}
 
@@ -224,41 +240,46 @@ func (c *Client) completeMFA(auth *AuthState, mfaDetails map[string]interface{})
 	}
 
 	auth.ExpiresAt = time.Now().Add(23 * time.Hour)
-	c.auth = auth
+	c.SetAuth(auth)
 	c.log.Info().Msg("MFA login successful")
-	return auth, nil
+	return cloneAuth(auth), nil
 }
 
 // RefreshToken refreshes the access token.
 func (c *Client) RefreshToken() (*AuthState, error) {
-	if c.auth == nil {
+	cur := c.Auth()
+	if cur == nil {
 		return nil, fmt.Errorf("no auth state to refresh")
 	}
 
 	c.log.Info().Msg("refreshing access token")
 
-	payload := c.authenticatedPayload("default")
-	payload["refresh_token"] = c.auth.RefreshToken
+	payload := c.authenticatedPayloadWith(cur, "default")
+	payload["refresh_token"] = cur.RefreshToken
 
 	resp, err := c.postJSON(c.WyzeURL+"/user/refresh_token", c.defaultHeaders(), payload)
 	if err != nil {
 		return nil, fmt.Errorf("refresh_token: %w", err)
 	}
 
+	updated := cloneAuth(cur)
 	if at, ok := resp["access_token"].(string); ok {
-		c.auth.AccessToken = at
+		updated.AccessToken = at
 	}
 	if rt, ok := resp["refresh_token"].(string); ok {
-		c.auth.RefreshToken = rt
+		updated.RefreshToken = rt
 	}
-	c.auth.ExpiresAt = time.Now().Add(23 * time.Hour)
+	updated.ExpiresAt = time.Now().Add(23 * time.Hour)
 
+	c.SetAuth(updated)
 	c.log.Info().Msg("token refreshed")
-	return c.auth, nil
+	return cloneAuth(updated), nil
 }
 
 // NeedsRefresh returns true if the token should be refreshed.
 func (c *Client) NeedsRefresh() bool {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
 	if c.auth == nil {
 		return true
 	}
@@ -266,9 +287,37 @@ func (c *Client) NeedsRefresh() bool {
 }
 
 // EnsureAuth ensures we have a valid token, refreshing if needed.
-// Fires the auth observer on failure / recovery.
+// Concurrent callers coalesce under refreshMu so a nearing-expiry or
+// missing token triggers only one refresh/login round-trip. Fires the
+// auth observer on failure / recovery.
 func (c *Client) EnsureAuth() error {
-	if c.auth == nil {
+	if !c.NeedsRefresh() {
+		return nil
+	}
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if !c.NeedsRefresh() {
+		return nil
+	}
+	return c.reauthLocked(false)
+}
+
+// forceReauth refreshes or re-logs in after Wyze rejects failedToken
+// with code 2001 (expired/revoked before our local ExpiresAt clock).
+// Concurrent callers that failed with the same token coalesce into one
+// re-authentication.
+func (c *Client) forceReauth(failedToken string) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if cur := c.Auth(); cur != nil && cur.AccessToken != "" && cur.AccessToken != failedToken && !c.NeedsRefresh() {
+		return nil
+	}
+	return c.reauthLocked(true)
+}
+
+func (c *Client) reauthLocked(forced bool) error {
+	cur := c.Auth()
+	if cur == nil {
 		c.log.Debug().Msg("no auth state, initiating login")
 		if _, err := c.Login(); err != nil {
 			c.notifyAuthFailure(fmt.Errorf("initial login: %w", err))
@@ -277,20 +326,62 @@ func (c *Client) EnsureAuth() error {
 		c.notifyAuthRecover()
 		return nil
 	}
-	if c.NeedsRefresh() {
-		c.log.Debug().Time("expires_at", c.auth.ExpiresAt).Msg("token nearing expiry, refreshing")
-		_, err := c.RefreshToken()
-		if err != nil {
-			c.log.Warn().Err(err).Msg("token refresh failed, re-logging in")
-			c.auth = nil
-			if _, err = c.Login(); err != nil {
-				c.notifyAuthFailure(fmt.Errorf("token refresh + relogin both failed: %w", err))
-				return err
-			}
-		}
-		c.notifyAuthRecover()
+	if forced {
+		c.log.Warn().Msg("access token rejected (code 2001), refreshing auth")
+	} else {
+		c.log.Debug().Time("expires_at", cur.ExpiresAt).Msg("token nearing expiry, refreshing")
 	}
+	if _, err := c.RefreshToken(); err != nil {
+		c.log.Warn().Err(err).Msg("token refresh failed, re-logging in")
+		if _, err = c.Login(); err != nil {
+			// Keep the prior non-nil AuthState intact so concurrent
+			// readers never dereference nil; mark it expired if it was
+			// rejected early so the next caller goes straight to reauth.
+			if forced {
+				c.authMu.Lock()
+				if c.auth != nil && c.auth.AccessToken == cur.AccessToken {
+					expired := *c.auth
+					expired.ExpiresAt = time.Time{}
+					c.auth = &expired
+				}
+				c.authMu.Unlock()
+			}
+			c.notifyAuthFailure(fmt.Errorf("token refresh + relogin both failed: %w", err))
+			return err
+		}
+	}
+	c.notifyAuthRecover()
 	return nil
+}
+
+func isAccessTokenExpired(err error) bool {
+	var apiErr *WyzeAPIError
+	return errors.As(err, &apiErr) && apiErr.AccessTokenExpired()
+}
+
+// doAuthenticated ensures a valid token, runs fn with an immutable auth
+// snapshot, and — if Wyze returns code 2001 (access token expired) —
+// forces a single serialized refresh/re-login and retries fn once.
+func (c *Client) doAuthenticated(fn func(auth *AuthState) (map[string]interface{}, error)) (map[string]interface{}, error) {
+	if err := c.EnsureAuth(); err != nil {
+		return nil, err
+	}
+	auth := c.Auth()
+	if auth == nil {
+		return nil, fmt.Errorf("no auth state available")
+	}
+	resp, err := fn(auth)
+	if err == nil || !isAccessTokenExpired(err) {
+		return resp, err
+	}
+	if err := c.forceReauth(auth.AccessToken); err != nil {
+		return nil, err
+	}
+	auth = c.Auth()
+	if auth == nil {
+		return nil, fmt.Errorf("no auth state available after reauth")
+	}
+	return fn(auth)
 }
 
 func (c *Client) notifyAuthFailure(err error) {
@@ -307,17 +398,17 @@ func (c *Client) notifyAuthRecover() {
 
 // GetUserInfo retrieves the authenticated user's profile.
 func (c *Client) GetUserInfo() (*WyzeAccount, error) {
-	if err := c.EnsureAuth(); err != nil {
-		return nil, err
-	}
-
-	resp, err := c.postJSON(c.WyzeURL+"/user/get_user_info", c.defaultHeaders(), c.authenticatedPayload("default"))
+	var phoneID string
+	resp, err := c.doAuthenticated(func(auth *AuthState) (map[string]interface{}, error) {
+		phoneID = auth.PhoneID
+		return c.postJSON(c.WyzeURL+"/user/get_user_info", c.defaultHeaders(), c.authenticatedPayloadWith(auth, "default"))
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get_user_info: %w", err)
 	}
 
 	account := &WyzeAccount{
-		PhoneID: c.auth.PhoneID,
+		PhoneID: phoneID,
 	}
 	if v, ok := resp["email"].(string); ok {
 		account.Email = v
@@ -341,8 +432,8 @@ func (c *Client) GetUserInfo() (*WyzeAccount, error) {
 // loginHeaders returns headers for the login endpoint specifically.
 func (c *Client) loginHeaders() map[string]string {
 	var phoneID string
-	if c.auth != nil {
-		phoneID = c.auth.PhoneID
+	if auth := c.Auth(); auth != nil {
+		phoneID = auth.PhoneID
 	}
 	if phoneID == "" {
 		phoneID = generatePhoneID()
@@ -374,9 +465,18 @@ func (c *Client) defaultHeaders() map[string]string {
 
 // authenticatedPayload returns the standard payload fields for authenticated endpoints.
 func (c *Client) authenticatedPayload(endpoint string) map[string]interface{} {
+	return c.authenticatedPayloadWith(c.Auth(), endpoint)
+}
+
+func (c *Client) authenticatedPayloadWith(auth *AuthState, endpoint string) map[string]interface{} {
 	sv := scSV["default"]
 	if v, ok := scSV[endpoint]; ok {
 		sv = v
+	}
+	var token, phoneID string
+	if auth != nil {
+		token = auth.AccessToken
+		phoneID = auth.PhoneID
 	}
 	return map[string]interface{}{
 		"sc":                sv[0],
@@ -386,23 +486,32 @@ func (c *Client) authenticatedPayload(endpoint string) map[string]interface{} {
 		"app_name":          "com.hualai.WyzeCam",
 		"phone_system_type": 1,
 		"ts":                time.Now().UnixMilli(),
-		"access_token":      c.auth.AccessToken,
-		"phone_id":          c.auth.PhoneID,
+		"access_token":      token,
+		"phone_id":          phoneID,
 	}
 }
 
 // signPayloadHeaders returns headers with HMAC signature for v4 API calls.
 func (c *Client) signPayloadHeaders(appID string, payload string) map[string]string {
+	return c.signPayloadHeadersWith(c.Auth(), appID, payload)
+}
+
+func (c *Client) signPayloadHeadersWith(auth *AuthState, appID string, payload string) map[string]string {
+	var token, phoneID string
+	if auth != nil {
+		token = auth.AccessToken
+		phoneID = auth.PhoneID
+	}
 	return map[string]string{
 		"content-type": "application/json",
-		"phoneid":      c.auth.PhoneID,
+		"phoneid":      phoneID,
 		"user-agent":   "wyze_ios_" + appVersion,
 		"appinfo":      "wyze_ios_" + appVersion,
 		"appversion":   appVersion,
-		"access_token": c.auth.AccessToken,
+		"access_token": token,
 		"appid":        appID,
 		"env":          "prod",
-		"signature2":   signMsg(appID, payload, c.auth.AccessToken),
+		"signature2":   signMsg(appID, payload, token),
 	}
 }
 
