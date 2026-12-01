@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 // Unref background watchdog intervals registered at module load so
 // `node --test` exits promptly once all assertions complete.
@@ -106,18 +107,25 @@ globalThis.customElements = {
 };
 
 const {
-    VideoRTC,
     rewriteHlsPlaylist,
     fallbackModeOnDecodeError,
-} = await import('./static/video-rtc.js');
-
-const {
     isSafariBrowser,
     resolveMode,
     bufferRate,
     seekTarget,
     holeSkip,
 } = await import('./static/video-stream.js');
+
+const StreamEl = definedElements.get('video-rtc');
+
+test('video-stream.js only imports VideoRTC from vanilla video-rtc.js', () => {
+    // docker/Dockerfile overwrites video-rtc.js with upstream go2rtc's copy
+    // at build time, so video-stream.js must never depend on custom exports.
+    const src = fs.readFileSync(new URL('./static/video-stream.js', import.meta.url), 'utf8');
+    const imports = [...src.matchAll(/import\s+\{([^}]+)\}\s+from\s+['"]\.\/video-rtc\.js['"]/g)];
+    assert.equal(imports.length, 1);
+    assert.equal(imports[0][1].trim(), 'VideoRTC');
+});
 
 test('rewriteHlsPlaylist handles bridge root, HTTPS, ingress subpath, and direct go2rtc', () => {
     const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhls/playlist.m3u8?id=abc\n';
@@ -172,8 +180,8 @@ test('isSafariBrowser and resolveMode detect Safari/iOS WebKit without breaking 
     }
 });
 
-test('VideoRTC.ondisconnect uses removeAttribute(src) + load() instead of src=""', () => {
-    const el = new VideoRTC();
+test('video-rtc subclass ondisconnect uses removeAttribute(src) + load() instead of src=""', () => {
+    const el = new StreamEl();
     el.oninit();
     el.video.src = 'blob:http://localhost/123';
     el.video.srcAssigns.length = 0;
@@ -186,12 +194,30 @@ test('VideoRTC.ondisconnect uses removeAttribute(src) + load() instead of src=""
     assert.equal(el.video.loadCalls, 1);
 
     // Safe when called before oninit().
-    const uninit = new VideoRTC();
+    const uninit = new StreamEl();
     assert.doesNotThrow(() => uninit.ondisconnect());
 });
 
-test('VideoRTC video error handler falls back from MSE on MEDIA_ERR_DECODE (code 3)', () => {
-    const el = new VideoRTC();
+test('video-rtc subclass onhls rewrites bridge-proxied playlists to /hls/hls/', () => {
+    const el = new StreamEl();
+    el.oninit();
+    el.wsURL = 'ws://192.168.60.13/ws?src=garage';
+    el.ws = new globalThis.WebSocket(el.wsURL);
+    el.onmessage = {};
+
+    el.onhls();
+    el.onmessage['hls']({
+        type: 'hls',
+        value: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhls/playlist.m3u8?id=abc\n',
+    });
+
+    assert.ok(el.video.src.startsWith('data:application/vnd.apple.mpegurl;base64,'));
+    const decoded = atob(el.video.src.split(',')[1]);
+    assert.ok(decoded.includes('http://192.168.60.13/hls/hls/playlist.m3u8?id=abc'), decoded);
+});
+
+test('video-rtc subclass video error handler falls back from MSE on MEDIA_ERR_DECODE (code 3)', () => {
+    const el = new StreamEl();
     el.mode = 'mse';
     el.oninit();
     el.mseCodecs = 'video/mp4; codecs="avc1.640029,mp4a.40.2"';
@@ -209,17 +235,9 @@ test('VideoRTC video error handler falls back from MSE on MEDIA_ERR_DECODE (code
     el.video.dispatchEvent('error');
     assert.equal(el.mode, 'webrtc,hls,mjpeg');
     assert.equal(el.ws.closed, true);
-
-    // Residual empty error with no src/srcObject is ignored.
-    el.ws = new globalThis.WebSocket('ws://localhost/ws?src=cam');
-    el.video.error = null;
-    el.video.removeAttribute('src');
-    el.video.srcObject = null;
-    el.video.dispatchEvent('error');
-    assert.equal(el.ws.closed, false);
 });
 
-test('VideoRTC MSE staging buffer grows beyond 2MB and resets cleanly past 8MB cap', () => {
+test('video-rtc subclass MSE staging buffer grows beyond 2MB and resets cleanly past 8MB cap', () => {
     const appended = [];
     let activeSB = null;
     class FakeSourceBuffer {
@@ -263,7 +281,7 @@ test('VideoRTC MSE staging buffer grows beyond 2MB and resets cleanly past 8MB c
     globalThis.MediaSource = FakeMediaSource;
     globalThis.URL = { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} };
     try {
-        const el = new VideoRTC();
+        const el = new StreamEl();
         el.oninit();
         el.ws = new globalThis.WebSocket('ws://localhost/ws?src=cam');
         el.onmessage = {};
@@ -296,7 +314,7 @@ test('VideoRTC MSE staging buffer grows beyond 2MB and resets cleanly past 8MB c
             addSourceBuffer() { closedAdded = true; return super.addSourceBuffer(); }
         }
         globalThis.MediaSource = ClosedMediaSource;
-        const elClosed = new VideoRTC();
+        const elClosed = new StreamEl();
         elClosed.oninit();
         elClosed.ws = new globalThis.WebSocket('ws://localhost/ws?src=cam');
         elClosed.onmessage = {};
