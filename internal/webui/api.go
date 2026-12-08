@@ -48,7 +48,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]interface{}{
 		"version":        s.version,
-		"go2rtc_version": "1.10.0",
+		"go2rtc_version": "1.9.15",
 	})
 }
 
