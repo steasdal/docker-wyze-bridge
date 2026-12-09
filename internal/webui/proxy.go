@@ -109,13 +109,27 @@ func (s *Server) proxyGet(w http.ResponseWriter, r *http.Request, upstream strin
 // :5080 can open a same-origin WebSocket (avoids CORS + mixed-origin).
 //
 // Path: /ws?src={cam} → ws://127.0.0.1:1984/api/ws?src={cam}
+func (s *Server) resolveStreamCameraName(src string) string {
+	if s.camMgr.GetCamera(src) != nil {
+		return src
+	}
+	if s.cfg != nil && s.cfg.SubstreamWidth > 0 && strings.HasSuffix(src, "_sub") {
+		base := strings.TrimSuffix(src, "_sub")
+		if s.camMgr.GetCamera(base) != nil {
+			return base
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request) {
 	src := r.URL.Query().Get("src")
 	if src == "" {
 		http.Error(w, "src query required", http.StatusBadRequest)
 		return
 	}
-	if s.camMgr.GetCamera(src) == nil {
+	camName := s.resolveStreamCameraName(src)
+	if camName == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -172,16 +186,16 @@ func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request) {
 	// status when go2rtc can't deliver. And go2rtc's answer to a dial
 	// that failed goes to the player as a text frame, not to its log,
 	// so it's read off the bytes on the way through (see wssniff.go).
-	cam := s.camMgr.GetCamera(src)
+	cam := s.camMgr.GetCamera(camName)
 	if cam != nil {
 		cam.AddPuller(1)
 		defer cam.AddPuller(-1)
 	}
-	s.sockets.add(src, upstream)
-	defer s.sockets.remove(src, upstream)
+	s.sockets.add(camName, upstream)
+	defer s.sockets.remove(camName, upstream)
 	sniff := newWSSniffer(func(text string) {
 		if msg := go2rtcWSError(text); msg != "" {
-			s.camMgr.RecordStreamError(s.rootCtx, src, msg)
+			s.camMgr.RecordStreamError(s.rootCtx, camName, msg)
 		}
 	})
 
