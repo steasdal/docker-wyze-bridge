@@ -126,6 +126,13 @@ type Config struct {
 	// wyzeapi model registry at startup. See wyzeapi.ApplyModelOverrides.
 	ModelOverrides string
 
+	// WebrtcProfile is the KVS data-channel resolution profile requested
+	// from WebRTC cameras on connect (e.g. "2k" for Floodlight V2 / Bulb
+	// Cam; empty or "none" disables). Per-camera overrides use
+	// WEBRTC_PROFILE_{CAM_NAME}. Requires go2rtc #profile= support
+	// (AlexxIT/go2rtc#2324).
+	WebrtcProfile string
+
 	// Per-camera overrides keyed by normalized camera name (UPPER_CASE)
 	CamOverrides map[string]CamOverride
 
@@ -135,10 +142,11 @@ type Config struct {
 
 // CamOverride holds per-camera setting overrides.
 type CamOverride struct {
-	Quality   *string
-	Audio     *bool
-	Record    *bool
-	RecordCmd *string // per-camera RECORD_CMD_<CAM> — overrides global
+	Quality       *string
+	Audio         *bool
+	Record        *bool
+	RecordCmd     *string // per-camera RECORD_CMD_<CAM> — overrides global
+	WebrtcProfile *string // per-camera WEBRTC_PROFILE_<CAM> — KVS data-channel profile (e.g. "2k", "none")
 }
 
 // Load reads configuration from environment variables, Docker secrets,
@@ -257,6 +265,7 @@ func Load() (*Config, error) {
 
 		// Internals
 		CamOverrides:    make(map[string]CamOverride),
+		WebrtcProfile:   env("WEBRTC_PROFILE", ""),
 		RefreshInterval: envDuration("REFRESH_INTERVAL", 30*time.Minute),
 	}
 
@@ -310,6 +319,16 @@ func (c *Config) CamRecord(camName string) bool {
 		return *ov.Record
 	}
 	return c.RecordAll
+}
+
+// CamWebrtcProfile returns the effective KVS WebRTC data-channel
+// resolution profile for a camera (e.g. "2k", "none", or "").
+func (c *Config) CamWebrtcProfile(camName string) string {
+	key := normalizeCamName(camName)
+	if ov, ok := c.CamOverrides[key]; ok && ov.WebrtcProfile != nil {
+		return strings.ToLower(strings.TrimSpace(*ov.WebrtcProfile))
+	}
+	return strings.ToLower(strings.TrimSpace(c.WebrtcProfile))
 }
 
 func normalizeCamName(name string) string {

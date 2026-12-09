@@ -438,7 +438,15 @@ func (m *Manager) streamSourceFor(cam *Camera) (url, protocol string) {
 	info := cam.GetInfo()
 	switch {
 	case cam.ForceWebRTC() || info.IsWebRTCStreamer():
-		return fmt.Sprintf("webrtc:http://127.0.0.1:%d/internal/wyze/webrtc/%s#format=wyze", m.cfg.BridgePort, cam.Name()), "webrtc"
+		// #profile= asks KVS WebRTC cameras (e.g. Floodlight V2 / Bulb Cam)
+		// to switch off their default 640x360 profile via the data channel
+		// (AlexxIT/go2rtc#2324). Configured globally via WEBRTC_PROFILE or
+		// per-camera via WEBRTC_PROFILE_{CAM_NAME}; "none" disables it.
+		frag := "#format=wyze"
+		if profile := m.cfg.CamWebrtcProfile(cam.Name()); profile != "" && profile != "none" {
+			frag += "#profile=" + profile
+		}
+		return fmt.Sprintf("webrtc:http://127.0.0.1:%d/internal/wyze/webrtc/%s%s", m.cfg.BridgePort, cam.Name(), frag), "webrtc"
 	case info.IsGwell():
 		return "", "gwell"
 	default:
