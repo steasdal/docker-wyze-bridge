@@ -1,10 +1,15 @@
-# ── Stage 1: Fetch go2rtc binary + video-rtc.js ─────────────────────────────
-FROM alpine:3.21 AS go2rtc-fetch
+# ── Stage 1: Build go2rtc (v1.9.15 + PR #2324 Wyze #profile= quality switch) ──
+FROM --platform=$BUILDPLATFORM golang:1.26.4-alpine AS go2rtc-build
 ARG GO2RTC_VERSION=1.9.15
 ARG TARGETARCH
+ARG TARGETVARIANT
+RUN apk add --no-cache git ca-certificates
+WORKDIR /go2rtc-src
+COPY patches/go2rtc-pr2324-wyze-profile.patch /tmp/go2rtc-pr2324.patch
 # BuildKit sets TARGETARCH; the legacy builder and some GUI builds
 # (Portainer, NAS apps) don't, so fall back to the arch we're running on.
-RUN apk add --no-cache curl ca-certificates && \
+RUN git clone --depth 1 --branch "v${GO2RTC_VERSION}" https://github.com/AlexxIT/go2rtc.git . && \
+    git apply /tmp/go2rtc-pr2324.patch && \
     ARCH=${TARGETARCH}; \
     if [ -z "$ARCH" ]; then \
       case "$(uname -m)" in \
@@ -14,14 +19,11 @@ RUN apk add --no-cache curl ca-certificates && \
         *) ARCH="$(uname -m)" ;; \
       esac; \
     fi; \
-    if [ "$ARCH" = "arm" ]; then ARCH="arm"; fi; \
-    curl -fsSL \
-      "https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/go2rtc_linux_${ARCH}" \
-      -o /go2rtc && \
-    chmod +x /go2rtc && \
-    curl -fsSL \
-      "https://github.com/AlexxIT/go2rtc/raw/v${GO2RTC_VERSION}/www/video-rtc.js" \
-      -o /video-rtc.js
+    GOARM=""; \
+    if [ "$ARCH" = "arm" ] && [ "$TARGETVARIANT" = "v7" ]; then GOARM=7; fi; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" GOARM="${GOARM}" \
+      go build -buildvcs=false -ldflags="-s -w" -o /go2rtc . && \
+    cp www/video-rtc.js /video-rtc.js
 
 # ── Stage 2: Build Go binary ──────────────────────────────────────────────────
 FROM golang:1.26.4-alpine AS builder
@@ -31,7 +33,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 # Replace placeholder video-rtc.js with real one before embedding
-COPY --from=go2rtc-fetch /video-rtc.js ./internal/webui/static/video-rtc.js
+COPY --from=go2rtc-build /video-rtc.js ./internal/webui/static/video-rtc.js
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -ldflags="-s -w -X main.Version=${VERSION}" \
@@ -62,7 +64,7 @@ RUN apk add --no-cache ca-certificates tzdata ffmpeg && \
 
 COPY --from=builder      /wyze-bridge   /usr/local/bin/wyze-bridge
 COPY --from=builder      /gwell-proxy   /usr/local/bin/gwell-proxy
-COPY --from=go2rtc-fetch /go2rtc        /usr/local/bin/go2rtc
+COPY --from=go2rtc-build /go2rtc        /usr/local/bin/go2rtc
 
 EXPOSE 5080
 EXPOSE 1984
