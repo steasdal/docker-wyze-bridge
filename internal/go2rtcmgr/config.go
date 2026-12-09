@@ -14,6 +14,7 @@ type Go2RTCConfig struct {
 	API     APIConfig              `yaml:"api"`
 	RTSP    RTSPConfig             `yaml:"rtsp"`
 	WebRTC  WebRTCConfig           `yaml:"webrtc"`
+	FFmpeg  map[string]string      `yaml:"ffmpeg,omitempty"`
 	Streams map[string]interface{} `yaml:"streams,omitempty"`
 	Record  *RecordGlobalConfig    `yaml:"record,omitempty"`
 }
@@ -152,6 +153,12 @@ func (b *ConfigBuilder) Build() *Go2RTCConfig {
 		RTSP: RTSPConfig{Listen: ":8554"},
 		WebRTC: WebRTCConfig{
 			Listen: ":8889",
+		},
+		// Lightweight preset for on-demand SUBSTREAM_WIDTH grid transcodes:
+		// ultrafast + Baseline Level 3.1 + 15fps + 1.2Mbps cap keeps CPU and
+		// Wi-Fi bandwidth low across 4+ concurrent grid tiles.
+		FFmpeg: map[string]string{
+			"h264/sub": "-c:v libx264 -g 30 -profile:v baseline -level:v 3.1 -preset:v ultrafast -tune:v zerolatency -crf 28 -maxrate 1200k -bufsize 1200k -r 15 -threads 2 -pix_fmt:v yuv420p",
 		},
 		// Streams is nil when empty so YAML omits the key entirely.
 		// go2rtc parses an empty flow-style `streams: {}` unreliably.

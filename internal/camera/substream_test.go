@@ -48,7 +48,7 @@ func TestRegisterStream_RegistersSubstreamWhenConfigured(t *testing.T) {
 	if _, ok := registered["driveway_security_cam"]; !ok {
 		t.Fatalf("primary stream not registered: %+v", registered)
 	}
-	wantSub := "ffmpeg:driveway_security_cam#video=h264#width=1280#audio=copy"
+	wantSub := "ffmpeg:driveway_security_cam#video=h264/sub#width=1280#audio=copy"
 	if got := registered["driveway_security_cam_sub"]; got != wantSub {
 		t.Errorf("substream src = %q, want %q", got, wantSub)
 	}
