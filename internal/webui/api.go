@@ -38,6 +38,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Surfaces the active issue count so HA can drive a binary
 	// sensor (config OK / problems) off /api/health.
 	body["config_errors"] = s.issues.Count()
+	if s.cfg != nil && s.cfg.SubstreamWidth > 0 {
+		body["substream_width"] = s.cfg.SubstreamWidth
+	}
 	if issueList := s.issues.List(); len(issueList) > 0 {
 		body["issues"] = issueList
 		body["status"] = "degraded"

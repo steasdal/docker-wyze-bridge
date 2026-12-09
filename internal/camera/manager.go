@@ -395,6 +395,13 @@ func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClien
 		Str("cam", cam.Name()).
 		Str("protocol", protocol).
 		Msg("camera connected successfully")
+	if m.cfg.SubstreamWidth > 0 {
+		subName := cam.Name() + "_sub"
+		subURL := fmt.Sprintf("ffmpeg:%s#video=h264#width=%d#audio=copy", cam.Name(), m.cfg.SubstreamWidth)
+		if err := go2rtc.AddStream(ctx, subName, subURL); err != nil {
+			m.log.Warn().Err(err).Str("cam", cam.Name()).Str("sub", subName).Msg("failed to add substream to go2rtc")
+		}
+	}
 	m.changeState(cam, StateStreaming)
 }
 

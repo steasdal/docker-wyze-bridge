@@ -133,6 +133,13 @@ type Config struct {
 	// (AlexxIT/go2rtc#2324).
 	WebrtcProfile string
 
+	// SubstreamWidth, when > 0 (e.g. 1280 for 720p or 1920 for 1080p),
+	// registers an on-demand transcoded `<cam>_sub` stream in go2rtc
+	// (`ffmpeg:<cam>#video=h264#width=<N>#audio=copy`) alongside each
+	// camera's native stream. Consumes zero CPU until a viewer connects
+	// and shares the parent camera's single upstream connection.
+	SubstreamWidth int
+
 	// Per-camera overrides keyed by normalized camera name (UPPER_CASE)
 	CamOverrides map[string]CamOverride
 
@@ -266,6 +273,7 @@ func Load() (*Config, error) {
 		// Internals
 		CamOverrides:    make(map[string]CamOverride),
 		WebrtcProfile:   env("WEBRTC_PROFILE", ""),
+		SubstreamWidth:  envInt("SUBSTREAM_WIDTH", 0),
 		RefreshInterval: envDuration("REFRESH_INTERVAL", 30*time.Minute),
 	}
 
