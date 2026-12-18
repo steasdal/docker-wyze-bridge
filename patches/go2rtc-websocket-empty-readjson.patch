@@ -1,0 +1,12 @@
+--- a/pkg/xnet/websocket/conn.go
++++ b/pkg/xnet/websocket/conn.go
+@@ -197,6 +197,9 @@ func (c *Conn) ReadJSON(v any) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if len(message) == 0 {
++		return io.ErrUnexpectedEOF
++	}
+ 
+ 	return json.Unmarshal(message, v)
+ }

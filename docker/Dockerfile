@@ -4,7 +4,7 @@
 # itself. GO2RTC_REF is a branch, tag or commit; ADD resolves a branch
 # to its head on every build, so a new commit on the branch invalidates
 # the cache.
-FROM golang:1.27.5-alpine AS go2rtc-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS go2rtc-build
 # BuildKit sets TARGETARCH; the legacy builder and some GUI builds
 # (Portainer, NAS apps) don't, so fall back to the build host's arch.
 ARG TARGETARCH
@@ -12,14 +12,18 @@ ARG GO2RTC_REPO=https://github.com/IDisposable/go2rtc.git
 ARG GO2RTC_REF=960e96fd8a988fe1dad2b3b55dbec014cf62d792
 WORKDIR /src
 ADD ${GO2RTC_REPO}#${GO2RTC_REF} /src
+COPY patches/go2rtc-websocket-empty-readjson.patch /tmp/go2rtc-websocket-empty-readjson.patch
 RUN set -eu; \
+    apk add --no-cache patch; \
+    patch -p1 < /tmp/go2rtc-websocket-empty-readjson.patch; \
     ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
     if [ "$ARCH" = "arm" ]; then export GOARM=7; fi; \
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
       go build -ldflags="-s -w" -o /out/go2rtc .
 
 # ── Stage 2: Build Go binary ──────────────────────────────────────────────────
-FROM golang:1.27.5-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
+ARG TARGETARCH
 RUN apk add --no-cache git ca-certificates
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -28,9 +32,12 @@ COPY . .
 # Replace placeholder video-rtc.js with real one before embedding
 COPY --from=go2rtc-build /src/www/video-rtc.js ./internal/webui/static/video-rtc.js
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux \
-    go build -ldflags="-s -w -X main.Version=${VERSION}" \
-    -o /wyze-bridge ./cmd/wyze-bridge
+RUN set -eu; \
+    ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
+    if [ "$ARCH" = "arm" ]; then export GOARM=7; fi; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
+      go build -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /wyze-bridge ./cmd/wyze-bridge
 
 # gwell-proxy — sidecar for OG Gwell cameras (GW_GC1/GC2) that speak
 # Wyze's Gwell/IoTVideo P2P protocol on the LAN. Doorbell-lineage GW_*
@@ -38,9 +45,12 @@ RUN CGO_ENABLED=0 GOOS=linux \
 # handled by go2rtc's native `#format=wyze` source type — no sidecar
 # there, just a shim handler in internal/webui/shim_kvs.go that feeds
 # go2rtc the Wyze KVS signaling URL + ICE servers.
-RUN CGO_ENABLED=0 GOOS=linux \
-    go build -ldflags="-s -w" \
-    -o /gwell-proxy ./cmd/gwell-proxy
+RUN set -eu; \
+    ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
+    if [ "$ARCH" = "arm" ]; then export GOARM=7; fi; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
+      go build -ldflags="-s -w" \
+      -o /gwell-proxy ./cmd/gwell-proxy
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 FROM alpine:3.21
