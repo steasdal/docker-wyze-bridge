@@ -73,7 +73,7 @@ func (s *Server) handleHLSProxy(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(path, ".m3u8") && !strings.Contains(path, "/") &&
 		!(hlsMediaFiles[path] && q.Get("id") != "") &&
-		s.camMgr.GetCamera(strings.TrimSuffix(path, ".m3u8")) != nil:
+		s.resolveStreamCameraName(strings.TrimSuffix(path, ".m3u8")) != "":
 		// Entry point: /hls/{cam}.m3u8 → /api/stream.m3u8?src={cam}
 		pass := url.Values{"src": {strings.TrimSuffix(path, ".m3u8")}}
 		for _, k := range hlsMasterQueryKeys {
@@ -176,6 +176,19 @@ func (s *Server) proxyGet(w http.ResponseWriter, r *http.Request, go2rtc *go2rtc
 // wsUpgradeTimeout bounds how long go2rtc gets to answer the upgrade.
 const wsUpgradeTimeout = 10 * time.Second
 
+func (s *Server) resolveStreamCameraName(src string) string {
+	if s.camMgr.GetCamera(src) != nil {
+		return src
+	}
+	if s.cfg != nil && s.cfg.SubstreamWidth > 0 && strings.HasSuffix(src, "_sub") {
+		base := strings.TrimSuffix(src, "_sub")
+		if s.camMgr.GetCamera(base) != nil {
+			return base
+		}
+	}
+	return ""
+}
+
 // handleWSProxy proxies WebSocket upgrade requests from the browser to
 // go2rtc. video-rtc.js negotiates WebRTC over a WebSocket at
 // /api/ws?src=... — we expose it at /ws?src=... so the page at
@@ -199,7 +212,8 @@ func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "src query required", http.StatusBadRequest)
 		return
 	}
-	if s.camMgr.GetCamera(src) == nil {
+	camName := s.resolveStreamCameraName(src)
+	if camName == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -305,16 +319,16 @@ func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request) {
 	// status when go2rtc can't deliver. And go2rtc's answer to a dial
 	// that failed goes to the player as a text frame, not to its log,
 	// so it's read off the bytes on the way through (see wssniff.go).
-	cam := s.camMgr.GetCamera(src)
+	cam := s.camMgr.GetCamera(camName)
 	if cam != nil {
 		cam.AddPuller(1)
 		defer cam.AddPuller(-1)
 	}
-	s.sockets.add(src, upstream)
-	defer s.sockets.remove(src, upstream)
+	s.sockets.add(camName, upstream)
+	defer s.sockets.remove(camName, upstream)
 	sniff := newWSSniffer(func(text string) {
 		if msg := go2rtcWSError(text); msg != "" {
-			s.camMgr.RecordStreamError(s.rootCtx, src, msg)
+			s.camMgr.RecordStreamError(s.rootCtx, camName, msg)
 		}
 	})
 
